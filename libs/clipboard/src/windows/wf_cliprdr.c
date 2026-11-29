@@ -2451,6 +2451,8 @@ static const GUID WF_SID_STopLevelBrowser = {
 	0x4C96BE40, 0x915C, 0x11CF, {0x99, 0xD3, 0x00, 0xAA, 0x00, 0x4A, 0xE8, 0x37}};
 static const GUID WF_BHID_SFUIObject = {
 	0x3981E225, 0xF559, 0x11D3, {0x8E, 0x3A, 0x00, 0xC0, 0x4F, 0x68, 0x37, 0xD5}};
+static const GUID WF_BHID_DataObject = {
+	0xB8C0BD9F, 0xED24, 0x455C, {0x83, 0xE6, 0xD5, 0x39, 0x0C, 0x4F, 0xE8, 0xC4}};
 
 static void wf_dd_log_integrity(void)
 {
@@ -2837,50 +2839,33 @@ static void wf_do_drag_out(wfClipboard *clipboard)
 	Sleep(60);
 	wf_send_left_up();
 
-	hdrop = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + drop_chars * sizeof(WCHAR));
-	if (hdrop)
+	/* Put the selection on the clipboard exactly like Ctrl+C in Explorer does (the
+	 * shell's own data object). It must not be owned by our clipboard window, or
+	 * file contents requests are refused as "set by this instance". The clipboard
+	 * update then sends the file format list, with the marker appended. */
 	{
-		DROPFILES *df = (DROPFILES *)GlobalLock(hdrop);
-		if (df)
+		IDataObject *shell_obj = NULL;
+		HRESULT hr = IShellItemArray_BindToHandler(selection, NULL, &WF_BHID_DataObject,
+		                                           &IID_IDataObject, (void **)&shell_obj);
+		if (FAILED(hr) || !shell_obj)
 		{
-			WCHAR *p = (WCHAR *)((BYTE *)df + sizeof(DROPFILES));
-			df->pFiles = sizeof(DROPFILES);
-			df->fWide = TRUE;
-			for (i = 0; i < count; i++)
-			{
-				if (!paths[i])
-					continue;
-				wcscpy_s(p, drop_chars - (p - (WCHAR *)((BYTE *)df + sizeof(DROPFILES))), paths[i]);
-				p += wcslen(paths[i]) + 1;
-			}
-			*p = L'\0';
-			GlobalUnlock(hdrop);
-			if (try_open_clipboard(clipboard->hwnd))
-			{
-				EmptyClipboard();
-				if (SetClipboardData(CF_HDROP, hdrop))
-				{
-					hdrop = NULL; /* owned by the clipboard now */
-					ok = TRUE;
-				}
-				CloseClipboard();
-			}
+			wf_dd_log("drag out: no data object for the selection: 0x%08lx", hr);
+			goto done;
 		}
-	}
-	if (!ok)
-	{
-		wf_dd_log("drag out: failed to put the files on the clipboard");
-		goto done;
-	}
-
-	clipboard->drag_out_marker = marker;
-	marker = NULL;
-	wf_dd_log("drag out: sending the file list, rc %u", cliprdr_send_format_list(clipboard, 0));
-	if (clipboard->drag_out_marker)
-	{
-		/* Not consumed (send failed early). */
 		free(clipboard->drag_out_marker);
-		clipboard->drag_out_marker = NULL;
+		clipboard->drag_out_marker = marker;
+		marker = NULL;
+		hr = OleSetClipboard(shell_obj);
+		IDataObject_Release(shell_obj);
+		if (FAILED(hr))
+		{
+			wf_dd_log("drag out: OleSetClipboard failed: 0x%08lx", hr);
+			free(clipboard->drag_out_marker);
+			clipboard->drag_out_marker = NULL;
+			goto done;
+		}
+		ok = TRUE;
+		wf_dd_log("drag out: files are on the clipboard, the format list follows");
 	}
 
 done:
